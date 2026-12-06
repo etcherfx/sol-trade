@@ -248,6 +248,23 @@ def test_backfill_coverage_is_unknown_when_the_interval_cannot_be_inferred(monke
     assert any("starts at" in note for note in report["notes"])
 
 
+def test_backfill_coverage_is_unknown_when_no_spacing_is_usual(monkeypatch):
+    now = T0 + 3 * 86400
+    _feed(monkeypatch, settlements=[((T0 + h * HOUR) * 1000, 0.0001) for h in (0, 8, 48)])
+    report = funding.backfill_symbol("TKN", days=3, now=now)
+    assert report["errors"] == [] and report["settlements"] == 3 and report["gaps"] == 1
+    assert report["coverage"] is None and report["interval_hours"] is None  # median 24 h, but no spacing is 24 h
+
+
+def test_backfill_coverage_counts_dense_settlements_once(monkeypatch):
+    now = T0 + 3 * 86400
+    hours = (0, 8, 16, 24, 32, 40, 41, 42, 43, 44)  # five 8-hour spacings, then four 1-hour ones
+    _feed(monkeypatch, settlements=[((T0 + h * HOUR) * 1000, 0.0001) for h in hours])
+    report = funding.backfill_symbol("TKN", days=3, now=now)
+    assert report["errors"] == [] and report["interval_hours"] == 8
+    assert report["coverage"] == pytest.approx(52 / 72, abs=1e-6)  # hours 0 to 52 of 72, not 10 x 8 h
+
+
 def test_backfill_notes_a_late_start_with_a_single_settlement(monkeypatch):
     now = T0 + 7 * 86400
     _feed(monkeypatch, settlements=[((now - 2 * 86400) * 1000, 0.0001)])
