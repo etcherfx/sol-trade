@@ -33,6 +33,42 @@ def bars_frame(ticks: list[list[float]], period: int, t0: int = 1_700_000_000) -
     return pd.DataFrame(rows, columns=["ts", "open", "high", "low", "close", "volume"])
 
 
+class FakeFundingExchange:
+    """ccxt-like funding history: ``settlements`` are ``(ms stamp, rate)``, published once ``clock()`` passes them.
+
+    ``newest_page``: like a venue with shallow history, ``since`` is ignored and
+    the newest ``limit`` settlements come back. ``fail`` raises on every fetch.
+    """
+
+    id = "fake"
+
+    def __init__(self, settlements, clock=None, market="TKN/QUOTE:QUOTE", newest_page=False, has=True,
+                 fail=None, extra=None) -> None:
+        self.settlements = sorted(settlements)
+        self.clock = clock or (lambda: float("inf"))
+        self.market = market
+        self.newest_page = newest_page
+        self.has = {"fetchFundingRateHistory": has}
+        self.fail = fail
+        self.extra = extra or []  # raw rows added to every page (malformed, future)
+        self.calls: list[tuple] = []
+
+    def load_markets(self):
+        return {self.market: {"swap": True}}
+
+    def fetch_funding_rate_history(self, symbol, since=None, limit=100):
+        self.calls.append((symbol, since, limit))
+        if self.fail is not None:
+            raise self.fail
+        published = [s for s in self.settlements if s[0] / 1000 <= self.clock()]
+        if self.newest_page:
+            rows = published[-limit:]
+        else:
+            rows = [s for s in published if since is None or s[0] >= since][:limit]
+        out = [{"symbol": symbol, "timestamp": ms, "fundingRate": rate} for ms, rate in rows]
+        return out + list(self.extra)
+
+
 class FakeExchange:
     """ccxt-like ``fetch_ohlcv`` over a tick path, as of ``clock()``.
 

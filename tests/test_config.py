@@ -581,3 +581,37 @@ def test_decimals_does_not_cache_a_failure(monkeypatch):
         config().decimals(_MINT)
     assert config().decimals(_MINT) == 10**9
     assert len(calls) == 2
+
+
+@pytest.mark.parametrize("bad", [0, -1, "24", True, None, float("inf")])
+def test_funding_max_age_is_validated(tmp_path, bad):
+    import os
+
+    from sol_trade.config import Config
+
+    data = {**_PRIMARY, "funding": {"max_age_hours": bad}}
+    if bad == float("inf"):
+        path = tmp_path / "config.json"
+        path.write_text('{"primary_mint": "PRIMARY_MINT", "primary_mint_symbol": "QUOTE", '
+                        '"funding": {"max_age_hours": Infinity}}')
+        path = str(path)
+    else:
+        path = _write(tmp_path, data)
+    with pytest.raises(ValueError, match="funding.max_age_hours"):
+        Config(config_path=path, dotenv_path=os.devnull)
+
+
+def test_funding_max_age_defaults_and_hot_reloads(tmp_path):
+    import os
+
+    from sol_trade.config import Config
+
+    path = _write(tmp_path, _PRIMARY)
+    c = Config(config_path=path, dotenv_path=os.devnull)
+    assert c.funding == {"max_age_hours": 24}
+    _rewrite(path, {**_PRIMARY, "funding": {"max_age_hours": 12}}, 1_000_000.0)
+    c.maybe_reload_config()
+    assert c.funding["max_age_hours"] == 12
+    _rewrite(path, {**_PRIMARY, "funding": {"max_age_hours": 0}}, 1_000_100.0)
+    c.maybe_reload_config()  # invalid: the previous value stays
+    assert c.funding["max_age_hours"] == 12

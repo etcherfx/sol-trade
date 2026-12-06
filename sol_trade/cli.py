@@ -27,6 +27,7 @@ from sol_trade import (
     costs,
     evaluation,
     fear_greed,
+    funding,
     heartbeat,
     history,
     jupiter,
@@ -119,6 +120,19 @@ def cmd_backfill(args: argparse.Namespace) -> dict[str, Any]:
     symbols = _symbols(args.symbols, list(cfg.secondary_mint_symbols))
     if not symbols:
         raise CliError("no_symbols", "no symbols given and none configured")
+    if args.funding:
+        if args.timeframes:
+            raise CliError("usage", "--timeframes does not apply to --funding", exit_code=2)
+        reports = funding.backfill(symbols, days=args.days)
+        failed = [r for r in reports if r["errors"]]
+        if failed:
+            raise CliError(
+                "funding_incomplete",
+                f"{len(failed)} of {len(reports)} funding series had errors",
+                [{"symbol": r["symbol"], "market": r["market"], "errors": r["errors"]} for r in failed]
+                + [{"reports": reports}],
+            )
+        return {"funding": reports}
     timeframes = _symbols(args.timeframes, list(cfg.backfill["default_timeframes"]))
     reports = history.backfill(symbols, timeframes, days=args.days)
     failed = [r for r in reports if r["errors"]]
@@ -326,6 +340,7 @@ def _status() -> dict[str, Any]:
         "rpc_today": usage,
         "sentiment": sentiment.stats(),
         "fear_greed": fear_greed.stats(),
+        "funding": funding.stats(list(cfg.secondary_mint_symbols)),
         "warnings": warnings,
     }
 
@@ -694,8 +709,11 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--symbols", help="comma-separated symbols (default: traded tokens)")
     p.add_argument("--timeframes", help="comma-separated timeframes (default: backfill.default_timeframes)")
     p.add_argument("--days", type=int, help="days of history (default: backfill.default_days)")
-    p.add_argument("--fear-greed", action="store_true",
-                   help="fetch the Fear & Greed index history (sentiment.fear_greed_url) instead of candles")
+    inputs = p.add_mutually_exclusive_group()
+    inputs.add_argument("--fear-greed", action="store_true",
+                        help="fetch the Fear & Greed index history (sentiment.fear_greed_url) instead of candles")
+    inputs.add_argument("--funding", action="store_true",
+                        help="fetch perp funding rate history of each symbol's candle exchange instead of candles")
     p.set_defaults(run=cmd_backfill)
 
     p = sub.add_parser("import-sentiment", help="import archived Reddit posts and comments (NDJSON)")

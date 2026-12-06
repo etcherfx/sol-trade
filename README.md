@@ -182,6 +182,7 @@ Each section is an object in `config.json`; keys you leave out keep their defaul
 | | `max_sample_age_days` | Older quotes are stale | `14` |
 | | `request_interval_seconds` | Gap between Jupiter requests while measuring; keyless access allows 0.5 a second, a free API key 1 | `2.1` |
 | | `rate_limit_retries` / `rate_limit_backoff_seconds` | HTTP 429 retries, waiting the `Retry-After` header or doubling from the backoff | `4` / `5` |
+| `funding` | `max_age_hours` | How long a stored funding settlement counts before the next one; longer holes are `gaps` in `backfill --funding` and `status` | `24` |
 | `backfill` | `default_timeframes` / `default_days` | What `backfill` downloads without arguments | `["1h"]` / `730` |
 | | `page_limit` | Bars per exchange request | `100` |
 | `gates` | see [Research pipeline](#research-pipeline) | | |
@@ -450,13 +451,14 @@ Every strategy variant counts: the deflated Sharpe ratio corrects for the number
 | --- | --- |
 | `backfill [--symbols A,B] [--timeframes 1h,15m] [--days N]` | Per series: source, bars added, range, gaps, duplicates, bad bars, coverage of the requested days and notes such as where the venue's history starts |
 | `backfill --fear-greed` | The [Fear & Greed index](#fear--greed-index) history instead of candles: days received, inserted, updated, the stored range and missing days |
+| `backfill --funding [--symbols A,B] [--days N]` | The perp funding rate history of each symbol's candle exchange and quote (`BASE/QUOTE:QUOTE`) instead of candles, per symbol: exchange and market, settlements received, inserted, updated, skipped (malformed) and `future` (not settled yet), the stored range, `interval_hours`, `gaps` longer than `funding.max_age_hours`, `coverage` of the requested days and notes such as where the venue's history starts; `funding_incomplete` when a symbol failed. Can't be combined with `--fear-greed` or `--timeframes` |
 | `import-sentiment <file> [<file> ...] [--subreddits a,b] [--after YYYY-MM-DD] [--before YYYY-MM-DD]` | Per file: lines read, kept, inserted, duplicates, skipped (other subreddits, outside the days), bad lines, and the coverage it recorded per subreddit |
 | `backtest <strategy> <symbol>` | `verdict`, `reasons`, metrics, folds, benchmarks, gates, deflated Sharpe, trial number and count, flags, `rpc`; for a strategy that reads other symbols, `data.references` gives each one's source, stored range, the `series` read, `coverage` (share of selection bars with a value of each) and `usable_bars` (selection bars where every rule operand reading it has a value; below `gates.min_reference_coverage` of the selection bars the verdict is `INSUFFICIENT_EVIDENCE`) |
 | `candidates [--symbol S]` | The pipeline, trials, and whether trading is paused |
 | `promote <strategy> <symbol>` | The transition, or a refusal code (`not_passed`, `costs_unmeasured`, `paper_full`, `source_conflict`, `not_ready`, `holdout_insufficient`, `holdout_failed`, ...) |
 | `demote <strategy> <symbol> [--reason R]` | The transition; `demote_pending` while the bot still has to sell |
 | `measure-costs [--symbols A,B]` | The cost model per token, from fresh Jupiter quotes; `measure_incomplete` names any token not fully measured |
-| `status [--healthcheck]` | Bot mode and heartbeat, positions and P&L after costs, paper books, paused, RPC usage today, recorder health and sentiment coverage, the stored Fear & Greed range, warnings; `--healthcheck` exits 1 without a fresh heartbeat |
+| `status [--healthcheck]` | Bot mode and heartbeat, positions and P&L after costs, paper books, paused, RPC usage today, recorder health and sentiment coverage, the stored Fear & Greed range, each traded token's stored funding (market, settlements, range, newest rate, gaps), warnings; `--healthcheck` exits 1 without a fresh heartbeat |
 | `report` | `{"text": ...}`: a Discord-ready summary of at most 1,900 characters |
 | `approve <strategy> <symbol>` | Lets paper → live proceed when `require_approval` is on (interactive terminal only) |
 | `reopen <strategy> <symbol>` | Re-opens a hash rejected by the old fixed held-out trade minimum, once, after replaying its stored held-out period under the current rule (interactive terminal only) |

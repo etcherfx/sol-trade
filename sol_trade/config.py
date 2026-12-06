@@ -1,5 +1,6 @@
 import copy
 import json
+import math
 import os
 from typing import Any
 
@@ -81,6 +82,10 @@ SECTION_DEFAULTS: dict[str, dict[str, Any]] = {
         "request_interval_seconds": 2.1,
         "rate_limit_retries": 4,
         "rate_limit_backoff_seconds": 5.0,
+    },
+    "funding": {
+        # A perp funding settlement is read for at most this long; older reads as missing.
+        "max_age_hours": 24,
     },
     "backfill": {
         "default_timeframes": ["1h"],
@@ -267,6 +272,7 @@ class Config:
     rpc: dict[str, Any]
     sentiment: dict[str, Any]
     costs: dict[str, Any]
+    funding: dict[str, Any]
     backfill: dict[str, Any]
     gates: dict[str, Any]
     promotion: dict[str, Any]
@@ -401,6 +407,12 @@ class Config:
                     f"token_exchanges.{symbol} must be an exchange id or "
                     '{"exchange": "<ccxt id>", "quote": "<symbol>"} with non-empty strings'
                 )
+        max_age = self.funding.get("max_age_hours")
+        if not (
+            isinstance(max_age, (int, float)) and not isinstance(max_age, bool)
+            and math.isfinite(max_age) and max_age > 0
+        ):
+            raise ValueError("funding.max_age_hours must be a positive number of hours")
         # A key that names no configured token is the candle source of a symbol
         # strategies only read (a `ref` operand). One that differs
         # from a configured symbol only in case is a typo: that token would

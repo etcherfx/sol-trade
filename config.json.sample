@@ -38,6 +38,10 @@
     "max_sample_age_days": 14
   },
 
+  "funding": {
+    "max_age_hours": 24
+  },
+
   "backfill": {
     "default_timeframes": ["1h"],
     "default_days": 730,
