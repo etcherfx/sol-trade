@@ -85,7 +85,7 @@ def parse(page: Any, now: float) -> tuple[list[tuple[int, float]], int, int]:
             stamp = entry["timestamp"]
             rate = float(entry["fundingRate"])
             ts = math.ceil(int(stamp) / 1000)
-        except (KeyError, TypeError, ValueError):
+        except (KeyError, TypeError, ValueError, ArithmeticError):  # missing, non-numeric, NaN, infinite, huge
             malformed += 1
             continue
         if not math.isfinite(rate):

@@ -270,12 +270,15 @@ def test_malformed_rows_are_skipped(monkeypatch):
     bad = [{"timestamp": None, "fundingRate": 0.1}, {"timestamp": T0 * 1000}, {"fundingRate": 0.1},
            {"timestamp": T0 * 1000 + 1, "fundingRate": float("nan")},
            {"timestamp": T0 * 1000 + 2, "fundingRate": float("inf")},
-           {"timestamp": "x", "fundingRate": 0.1}, {"timestamp": T0 * 1000 + 3, "fundingRate": None}]
+           {"timestamp": "x", "fundingRate": 0.1}, {"timestamp": T0 * 1000 + 3, "fundingRate": None},
+           {"timestamp": float("inf"), "fundingRate": 0.1}, {"timestamp": float("-inf"), "fundingRate": 0.1},
+           {"timestamp": float("nan"), "fundingRate": 0.1}, {"timestamp": 10**400, "fundingRate": 0.1},
+           {"timestamp": T0 * 1000 + 4, "fundingRate": 10**400}, None, "row"]
     rows, malformed, future = funding.parse(bad, now)
     assert rows == [] and malformed == len(bad) and future == 0
     _feed(monkeypatch, settlements=_grid(T0, now), extra=bad)
     report = funding.backfill_symbol("TKN", days=2, now=now)
-    assert report["skipped"] >= len(bad) and report["settlements"] == 6
+    assert report["errors"] == [] and report["skipped"] >= len(bad) and report["settlements"] == 6
     assert all(rate == 0.0001 for *_, rate in _stored())
 
 
