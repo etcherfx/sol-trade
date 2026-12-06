@@ -272,7 +272,8 @@ def values(symbol: str | None, closes: np.ndarray, period: int = 1) -> np.ndarra
 
     Only settlements stamped strictly before the close count. NaN when fewer
     than ``period`` exist, when the newest is older than ``funding.max_age_hours``,
-    or when two of the ``period`` settlements are further apart than that.
+    or when two consecutive settlements among the ``period`` are further apart
+    than that (each gap, not the span of all ``period``).
     """
     closes = np.asarray(closes, dtype=float)
     out = np.full(closes.shape, np.nan)
