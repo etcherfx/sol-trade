@@ -217,7 +217,7 @@ def test_backfill_refuses_a_venue_without_funding_history(monkeypatch):
     _feed(monkeypatch, has=False)
     report = funding.backfill_symbol("TKN", days=5, now=T0)
     assert report["errors"] and "offers no funding rate history" in report["errors"][0]
-    assert report["coverage"] is None
+    assert report["coverage"] is None and report["interval_hours"] is None
     _feed(monkeypatch, market="OTHER/QUOTE:QUOTE")
     report = funding.backfill_symbol("TKN", days=5, now=T0)
     assert "lists no perpetual market TKN/QUOTE:QUOTE" in report["errors"][0]
@@ -232,7 +232,7 @@ def test_backfill_reports_the_real_range_when_the_venue_returns_its_newest_page(
     report = funding.backfill_symbol("TKN", days=200, now=now)
     assert report["errors"] == [] and report["settlements"] == 100
     assert report["first"] == history._iso(settlements[-100][0] // 1000)
-    assert report["coverage"] < 0.2
+    assert report["coverage"] < 0.2 and report["interval_hours"] == 8
     assert any("starts at" in note for note in report["notes"])
     assert report["pages"] == 2  # the second page made no progress
 
@@ -254,6 +254,14 @@ def test_backfill_coverage_is_unknown_when_no_spacing_is_usual(monkeypatch):
     report = funding.backfill_symbol("TKN", days=3, now=now)
     assert report["errors"] == [] and report["settlements"] == 3 and report["gaps"] == 1
     assert report["coverage"] is None and report["interval_hours"] is None  # median 24 h, but no spacing is 24 h
+
+
+def test_backfill_coverage_is_unknown_when_only_half_the_spacings_are_usual(monkeypatch):
+    now = T0 + 3 * 86400
+    _feed(monkeypatch, settlements=[((T0 + h * HOUR) * 1000, 0.0001) for h in (0, 4, 12, 20, 44)])
+    report = funding.backfill_symbol("TKN", days=3, now=now)
+    assert report["errors"] == [] and report["settlements"] == 5
+    assert report["coverage"] is None and report["interval_hours"] is None  # median 8 h, shared by 2 of 4 spacings
 
 
 def test_backfill_coverage_counts_dense_settlements_once(monkeypatch):
@@ -278,8 +286,38 @@ def test_pager_stops_when_a_page_makes_no_progress(monkeypatch):
     now = T0 + 30 * 86400
     feed = _feed(monkeypatch, settlements=_grid(T0, T0 + 5 * 86400), newest_page=True)  # all older than asked
     report = funding.backfill_symbol("TKN", days=1, now=now)
-    assert report["pages"] == 1 and report["settlements"] == 0 and report["coverage"] == 0.0
+    assert report["pages"] == 1 and report["settlements"] == 0
+    assert report["coverage"] == 0.0 and report["interval_hours"] is None
     assert len(feed.calls) == 1 and _stored() == []
+
+
+def test_backfill_reaches_a_market_listed_after_the_first_window(monkeypatch):
+    now = T0 + 200 * 86400
+    listed = now - 60 * 86400  # the first window of 100 x 8 hours (about 33 days) is empty
+    _feed(monkeypatch, settlements=_grid(listed, now), interval_ms=EIGHT * 1000)
+    report = funding.backfill_symbol("TKN", days=200, now=now)
+    assert report["errors"] == [] and report["settlements"] == 180
+    assert report["interval_hours"] == 8 and report["coverage"] == pytest.approx(0.3, abs=0.01)
+    assert any("starts at" in note for note in report["notes"])
+
+
+def test_pager_stops_against_a_venue_that_never_returns_anything(monkeypatch):
+    now = T0 + 30 * 86400
+    feed = _feed(monkeypatch, interval_ms=HOUR * 1000)
+    report = funding.backfill_symbol("TKN", days=30, now=now)
+    assert report["errors"] == [] and report["settlements"] == 0
+    assert report["coverage"] == 0.0 and report["interval_hours"] is None
+    assert report["pages"] == len(feed.calls) == 8  # 720 hours in steps of 100
+    assert funding.refresh("TKN", start=now - EIGHT, now=now) == 0
+    assert len(feed.calls) == 9  # one window covers the gap since the last bar
+
+
+def test_refresh_reaches_settlements_after_a_long_hole(monkeypatch):
+    now = T0 + 70 * 86400
+    _put((T0, 0.0001))
+    _feed(monkeypatch, settlements=[(T0 * 1000, 0.0001), *_grid(T0 + 60 * 86400, now)], interval_ms=EIGHT * 1000)
+    assert funding.refresh("TKN", start=T0, now=now) == 30
+    assert len(_stored()) == 31
 
 
 def test_malformed_rows_are_skipped(monkeypatch):
@@ -305,6 +343,12 @@ def test_future_stamped_rows_are_not_stored(monkeypatch):
     report = funding.backfill_symbol("TKN", days=2, now=now)
     assert report["future"] >= 2
     assert max(ts for _, _, ts, _ in _stored()) <= now
+
+
+def test_a_huge_max_age_reads_without_overflow(monkeypatch):
+    _put((T0, 0.001), (T0 + EIGHT, 0.003))
+    monkeypatch.setattr(config(), "funding", {"max_age_hours": 1e300})
+    np.testing.assert_array_equal(funding.values("TKN", np.array([T0 + 10**9]), period=2), [0.002])
 
 
 def test_funding_series_are_keyed_by_venue_and_market(monkeypatch):

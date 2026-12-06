@@ -108,8 +108,18 @@ def _exchange_for(source: FundingSource) -> Any:
     return exchange
 
 
+# Shortest settlement interval assumed when skipping an empty page. Some venues
+# (ccxt's Bybit) answer only ``limit`` intervals after ``since``, so a step of
+# ``limit`` hours never jumps past a window they would have answered.
+_MIN_INTERVAL = 3600
+
+
 def _fetch(exchange: Any, source: FundingSource, since: int, now: float, report: dict[str, Any]) -> list[tuple[int, float]]:
-    """Page forward from ``since`` by the stamps returned; stops when a page makes no progress."""
+    """Page forward from ``since`` by the stamps returned; stops when a page makes no progress.
+
+    An empty page moves the cursor ``page_limit`` hours on (a market listed
+    after the first window), so the pages are bounded by the range until ``now``.
+    """
     page_limit = int(config().backfill.get("page_limit") or 100)
     seen: dict[int, float] = {}
     cursor = since
@@ -124,8 +134,11 @@ def _fetch(exchange: Any, source: FundingSource, since: int, now: float, report:
         for ts, rate in rows:
             if ts >= since:
                 seen[ts] = rate
-        if newest is None or newest < cursor:
-            break  # empty, or the venue ignored `since` and returned what we already have
+        if newest is None:
+            cursor += page_limit * _MIN_INTERVAL  # nothing in this window; try the next one
+            continue
+        if newest < cursor:
+            break  # the venue ignored `since` and returned what we already have
         cursor = newest + 1
     return sorted(seen.items())
 
@@ -288,7 +301,7 @@ def values(symbol: str | None, closes: np.ndarray, period: int = 1) -> np.ndarra
     try:
         rows = conn.execute(
             "SELECT ts, rate FROM funding WHERE exchange = ? AND market = ? AND ts >= ? AND ts < ? ORDER BY ts",
-            (source.exchange, source.market, int(math.floor(wanted[0] - period * max_age)),
+            (source.exchange, source.market, int(math.floor(max(-(2.0**62), wanted[0] - period * max_age))),
              int(math.ceil(wanted[-1]))),
         ).fetchall()
     finally:
