@@ -583,7 +583,7 @@ def test_decimals_does_not_cache_a_failure(monkeypatch):
     assert len(calls) == 2
 
 
-@pytest.mark.parametrize("bad", [0, -1, "24", True, None, float("inf")])
+@pytest.mark.parametrize("bad", [0, -1, "24", True, None, float("inf"), 10**400, -(10**400)])
 def test_funding_max_age_is_validated(tmp_path, bad):
     import os
 
@@ -614,4 +614,7 @@ def test_funding_max_age_defaults_and_hot_reloads(tmp_path):
     assert c.funding["max_age_hours"] == 12
     _rewrite(path, {**_PRIMARY, "funding": {"max_age_hours": 0}}, 1_000_100.0)
     c.maybe_reload_config()  # invalid: the previous value stays
+    assert c.funding["max_age_hours"] == 12
+    _rewrite(path, {**_PRIMARY, "funding": {"max_age_hours": 10**400}}, 1_000_200.0)
+    c.maybe_reload_config()  # too large for a float: refused like any invalid value
     assert c.funding["max_age_hours"] == 12

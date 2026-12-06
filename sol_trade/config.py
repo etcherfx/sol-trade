@@ -408,10 +408,11 @@ class Config:
                     '{"exchange": "<ccxt id>", "quote": "<symbol>"} with non-empty strings'
                 )
         max_age = self.funding.get("max_age_hours")
-        if not (
-            isinstance(max_age, (int, float)) and not isinstance(max_age, bool)
-            and math.isfinite(max_age) and max_age > 0
-        ):
+        try:
+            hours = float(max_age) if isinstance(max_age, (int, float)) and not isinstance(max_age, bool) else math.nan
+        except OverflowError:  # a JSON integer too large for a float
+            hours = math.nan
+        if not (math.isfinite(hours) and hours > 0):
             raise ValueError("funding.max_age_hours must be a positive number of hours")
         # A key that names no configured token is the candle source of a symbol
         # strategies only read (a `ref` operand). One that differs
