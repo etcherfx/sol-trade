@@ -9,7 +9,7 @@ import pytest
 
 from sol_trade import backtest, cli, costs, data_source, evaluation, funding, history, rpc, spec, trading
 from sol_trade.config import config
-from sol_trade.engine import Book, SimExecutor
+from sol_trade.engine import SELL, STOPLOSS, Book, Position, SimExecutor
 from tests.fakes import FakeExchange, FakeFundingExchange, bars_frame, make_ticks
 from tests.test_evaluation import _market
 from tests.test_parity import FIXTURE, MODEL, PERIOD, _fills, _trades
@@ -214,10 +214,12 @@ def test_funding_backfill_is_idempotent(monkeypatch):
 
 
 def test_backfill_refuses_a_venue_without_funding_history(monkeypatch):
+    _put((T0 - 86400, 0.0001))
     _feed(monkeypatch, has=False)
     report = funding.backfill_symbol("TKN", days=5, now=T0)
     assert report["errors"] and "offers no funding rate history" in report["errors"][0]
     assert report["coverage"] is None and report["interval_hours"] is None
+    assert report["settlements"] == 1 and _stored() == [("okx", MARKET, T0 - 86400, 0.0001)]
     _feed(monkeypatch, market="OTHER/QUOTE:QUOTE")
     report = funding.backfill_symbol("TKN", days=5, now=T0)
     assert "lists no perpetual market TKN/QUOTE:QUOTE" in report["errors"][0]
@@ -351,6 +353,58 @@ def test_a_huge_max_age_reads_without_overflow(monkeypatch):
     np.testing.assert_array_equal(funding.values("TKN", np.array([T0 + 10**9]), period=2), [0.002])
 
 
+@pytest.mark.parametrize("limit", [0.5, 0, -100, "0", float("inf"), float("nan"), True, None])
+def test_an_invalid_page_limit_is_refused_before_any_request(monkeypatch, limit):
+    now = T0 + 2 * 86400
+    monkeypatch.setitem(config().backfill, "page_limit", limit)
+    feed = _feed(monkeypatch, max_calls=2)
+    report = funding.backfill_symbol("TKN", days=2, now=now)
+    assert len(report["errors"]) == 1 and "backfill.page_limit" in report["errors"][0]
+    with pytest.raises(ValueError, match=r"backfill\.page_limit"):
+        funding.refresh("TKN", start=T0, now=now)
+    assert feed.calls == []
+
+
+@pytest.mark.parametrize("days", [0, -3, float("nan"), float("inf"), float("-inf"), True, "7"])
+def test_backfill_refuses_days_that_are_not_positive(monkeypatch, days):
+    feed = _feed(monkeypatch, max_calls=2)
+    with pytest.raises(ValueError, match="days must be a positive number"):
+        funding.backfill_symbol("TKN", days=days, now=T0)
+    assert feed.calls == []
+
+
+def test_backfill_refuses_default_days_that_are_not_positive(monkeypatch):
+    monkeypatch.setitem(config().backfill, "default_days", -1)
+    feed = _feed(monkeypatch, max_calls=2)
+    with pytest.raises(ValueError, match="days must be a positive number"):
+        funding.backfill_symbol("TKN", now=T0)
+    code, payload = _run("backfill", "--funding", "--symbols", "TKN", "--days", "0")
+    assert code == 1 and payload["error"] == "failed" and "days" in payload["message"]
+    assert feed.calls == []
+
+
+@pytest.mark.parametrize("days", [1e300, 10**400], ids=["float", "int"])
+def test_backfill_of_more_days_than_since_1970_starts_at_the_epoch(monkeypatch, days):
+    now = T0 + 2 * 86400
+    feed = _feed(monkeypatch, settlements=_grid(T0, now), max_calls=3)
+    report = funding.backfill_symbol("TKN", days=days, now=now)
+    assert report["errors"] == [] and report["settlements"] == 6
+    assert feed.calls[0][1] == 0 and len(feed.calls) == 2
+
+
+@pytest.mark.parametrize("hours", [1e300, 1e308])
+def test_a_huge_max_age_still_lets_refresh_fetch(monkeypatch, caplog, hours):
+    now = T0 + 2 * 86400 + 60
+    feed = _feed(monkeypatch, settlements=_grid(T0, now), max_calls=3)
+    monkeypatch.setattr(config(), "funding", {"max_age_hours": hours})
+    config()._validate_config()  # the age is accepted
+    caplog.clear()
+    with caplog.at_level(logging.WARNING):
+        trading._refresh_funding("TKN", _filter_spec(period=2), T0 + 86400, now)
+    assert [r for r in caplog.records if r.levelno >= logging.WARNING] == []
+    assert len(_stored()) == 7 and feed.calls[0][1] == 0  # hours 0 to 48 every 8 hours
+
+
 def test_funding_series_are_keyed_by_venue_and_market(monkeypatch):
     _put((T0, 0.001))
     _put((T0, -0.002), source=funding.FundingSource("okx", "TKN/USD:USD"))
@@ -372,11 +426,13 @@ def test_cli_backfill_funding_reports_a_failing_symbol(monkeypatch):
     code, payload = _run("backfill", "--funding", "--symbols", "TKN", "--days", "3")
     assert code == 0, payload
     assert payload["funding"][0]["market"] == MARKET and payload["funding"][0]["errors"] == []
+    _put((T0, 0.0001))
     _feed(monkeypatch, fail=ConnectionError("venue down"))
     code, payload = _run("backfill", "--funding", "--symbols", "TKN,OTHER")
     assert code == 1 and payload["error"] == "funding_incomplete"
     assert payload["details"][0]["errors"] == ["ConnectionError: venue down"]
     assert len(payload["details"][-1]["reports"]) == 2
+    assert _stored() == [("okx", MARKET, T0, 0.0001)]  # the failure kept the settlement stored before it
     code, payload = _run("status")
     assert code == 0 and set(payload["funding"]) == set(config().secondary_mint_symbols)
     assert {"exchange", "market", "settlements", "first", "last", "latest", "gaps"} <= set(payload["funding"]["SOL"])
@@ -531,20 +587,31 @@ def test_backtest_and_live_loop_trade_identically_with_funding(monkeypatch, seed
     assert _fills(live, last_closed) == _fills(sim, last_closed)
 
 
-def test_a_failed_funding_refresh_keeps_the_bar_and_logs(monkeypatch, caplog):
+def test_a_failed_funding_refresh_decides_the_bar_on_stored_funding(monkeypatch, caplog):
     ticks = make_ticks(80, seed=5)
     frame = bars_frame(ticks, PERIOD)
     t0 = int(frame["ts"].iat[0])
-    clock = {"now": t0 + 60 * PERIOD + 1}
-    exchange, feed = _live_exchange(monkeypatch, ticks, clock, t0, [])
+    bar = t0 + 59 * PERIOD
+    clock = {"now": bar + PERIOD + 1}
+    _, feed = _live_exchange(monkeypatch, ticks, clock, t0, [])
     feed.fail = ConnectionError("venue down")
-    strategy = spec.compile_spec({**FUNDED_PARITY, "risk": {"stoploss": 0.01}})
+    _put((t0 + 50 * PERIOD, 0.0002), (t0 + 55 * PERIOD, 0.0004))
+    strategy = spec.compile_spec(FUNDED_PARITY)
     book = Book("dry_run", 100.0, SimExecutor(lambda _s: MODEL), 100.0, 100.0)
-    with caplog.at_level(logging.WARNING, logger="general_logger"):
+    state = book.state("TKN")
+    state.last_bar_ts = bar - PERIOD
+    price = float(frame["open"].iat[59])
+    state.position = Position("TKN", strategy.name, strategy.hash, price, 1.0, price, bar - 5 * PERIOD,
+                              stop=2 * price)  # every low of the bar reaches it
+    with caplog.at_level(logging.WARNING):
         view = trading.run_symbol(book, "TKN", strategy, now=clock["now"])
-    assert view["bars"] == 1 and book.state("TKN").last_bar_ts == t0 + 59 * PERIOD
-    assert any("funding refresh failed" in r.message and "venue down" in r.message for r in caplog.records)
-    assert np.isnan(view["values"]["fund"])
+    assert view["bars"] == 1 and state.last_bar_ts == bar and feed.calls
+    assert view["values"]["fund"] == pytest.approx(0.0003)  # the two stored settlements, period 2
+    assert state.position is None
+    assert [(f.side, f.reason, f.ts, f.price) for f in book.fills] == [(SELL, STOPLOSS, bar, price)]
+    warnings = [r.getMessage() for r in caplog.records if r.levelno >= logging.WARNING]
+    assert len(warnings) == 1 and "funding refresh failed" in warnings[0] and "venue down" in warnings[0]
+    assert len(_stored()) == 2
 
     def broken(*_a, **_k):
         raise sqlite3.OperationalError("disk I/O error")

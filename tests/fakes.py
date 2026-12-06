@@ -39,13 +39,14 @@ class FakeFundingExchange:
     ``newest_page``: like a venue with shallow history, ``since`` is ignored and
     the newest ``limit`` settlements come back. ``fail`` raises on every fetch.
     ``interval_ms``: like ccxt's Bybit, a page holds only stamps before
-    ``since + limit * interval_ms``.
+    ``since + limit * interval_ms``. ``max_calls``: a fetch beyond it raises, so a
+    pager that never stops fails instead of hanging.
     """
 
     id = "fake"
 
     def __init__(self, settlements, clock=None, market="TKN/QUOTE:QUOTE", newest_page=False, has=True,
-                 fail=None, extra=None, interval_ms=None) -> None:
+                 fail=None, extra=None, interval_ms=None, max_calls=None) -> None:
         self.settlements = sorted(settlements)
         self.clock = clock or (lambda: float("inf"))
         self.market = market
@@ -54,6 +55,7 @@ class FakeFundingExchange:
         self.fail = fail
         self.extra = extra or []  # raw rows added to every page (malformed, future)
         self.interval_ms = interval_ms
+        self.max_calls = max_calls
         self.calls: list[tuple] = []
 
     def load_markets(self):
@@ -61,6 +63,8 @@ class FakeFundingExchange:
 
     def fetch_funding_rate_history(self, symbol, since=None, limit=100):
         self.calls.append((symbol, since, limit))
+        if self.max_calls is not None and len(self.calls) > self.max_calls:
+            raise AssertionError(f"more than {self.max_calls} funding requests")
         if self.fail is not None:
             raise self.fail
         published = [s for s in self.settlements if s[0] / 1000 <= self.clock()]

@@ -114,13 +114,32 @@ def _exchange_for(source: FundingSource) -> Any:
 _MIN_INTERVAL = 3600
 
 
-def _fetch(exchange: Any, source: FundingSource, since: int, now: float, report: dict[str, Any]) -> list[tuple[int, float]]:
+def _page_limit() -> int:
+    """``backfill.page_limit`` as a whole number of rows; below 1 an empty page would not move the cursor forward."""
+    value = config().backfill.get("page_limit", 100)
+    if (isinstance(value, bool) or not isinstance(value, (int, float)) or not value >= 1
+            or (isinstance(value, float) and not math.isfinite(value))):
+        raise ValueError(f"backfill.page_limit must be a number of at least 1, not {value!r}")
+    return int(value)
+
+
+def _since(days: Any, now: float) -> int:
+    """Start of a backfill of ``days`` before ``now``, not before the Unix epoch; refuses days that aren't positive."""
+    if (isinstance(days, bool) or not isinstance(days, (int, float)) or not days > 0
+            or (isinstance(days, float) and not math.isfinite(days))):
+        raise ValueError(f"funding backfill days must be a positive number, not {days!r}")
+    span = days * 86400
+    return 0 if span >= now else int(now - span)
+
+
+def _fetch(
+    exchange: Any, source: FundingSource, since: int, now: float, page_limit: int, report: dict[str, Any]
+) -> list[tuple[int, float]]:
     """Page forward from ``since`` by the stamps returned; stops when a page makes no progress.
 
     An empty page moves the cursor ``page_limit`` hours on (a market listed
     after the first window), so the pages are bounded by the range until ``now``.
     """
-    page_limit = int(config().backfill.get("page_limit") or 100)
     seen: dict[int, float] = {}
     cursor = since
     while cursor <= now:
@@ -222,19 +241,23 @@ def _new_report(symbol: str, source: FundingSource) -> dict[str, Any]:
 def backfill_symbol(symbol: str, days: float | None = None, now: float | None = None) -> dict[str, Any]:
     """Fetch ``days`` of settlements (default ``backfill.default_days``) and report the stored range.
 
+    Days that aren't positive raise ValueError; a range reaching before 1970
+    starts at the epoch. An invalid ``backfill.page_limit`` is reported as an
+    error before any request.
+
     ``coverage`` is the share of the requested range the stored settlements
     span at their usual interval (see :func:`_coverage`), None when that
     interval can't be inferred (see :func:`_interval`) and 0.0 when nothing is
     stored; a venue with less history notes where it starts.
     """
     now = time.time() if now is None else now
-    days = days or float(config().backfill["default_days"])
+    since = _since(config().backfill["default_days"] if days is None else days, now)
     source = source_for(symbol)
     report = _new_report(symbol, source)
-    since = int(now - days * 86400)
     try:
+        page_limit = _page_limit()
         exchange = _exchange_for(source)
-        rows = _fetch(exchange, source, since, now, report)
+        rows = _fetch(exchange, source, since, now, page_limit, report)
         report["inserted"], report["updated"] = store(source, rows, now)
     except Exception as e:  # noqa: BLE001 - reported per symbol
         report["errors"].append(f"{type(e).__name__}: {e}")
@@ -265,15 +288,19 @@ def backfill(symbols: list[str], days: float | None = None, now: float | None = 
 def refresh(symbol: str, start: float, now: float | None = None) -> int:
     """Fetch settlements from the newest stored one (or ``start``) up to ``now``; returns how many were new.
 
-    Exchange errors raise; the live loop logs them and decides on stored rows.
+    Exchange errors and an invalid ``backfill.page_limit`` raise; the live loop
+    logs them and decides on stored rows. A ``start`` before 1970 (a huge
+    ``funding.max_age_hours``) starts at the epoch.
     """
     now = time.time() if now is None else now
+    start = min(max(start, 0.0), now)
     source = source_for(symbol)
+    page_limit = _page_limit()
     stored = _stamps(source, start, now)
     since = int(stored[-1]) + 1 if stored.size else int(start)
     exchange = _exchange_for(source)
     report = _new_report(symbol, source)
-    rows = _fetch(exchange, source, since, now, report)
+    rows = _fetch(exchange, source, since, now, page_limit, report)
     return store(source, rows, now)[0]
 
 
