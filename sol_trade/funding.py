@@ -176,6 +176,18 @@ def _gaps(stamps: np.ndarray) -> int:
     return int((np.diff(stamps) > max_age_seconds()).sum()) if stamps.size > 1 else 0
 
 
+def _interval(stamps: np.ndarray) -> float | None:
+    """The usual settlement interval, or None when it can't be inferred reliably.
+
+    It is the median spacing, which needs at least two spacings and must be at
+    most ``funding.max_age_hours``: a longer "usual" spacing is a hole, not an interval.
+    """
+    if stamps.size < 3:
+        return None
+    interval = float(np.median(np.diff(stamps)))
+    return interval if interval <= max_age_seconds() else None
+
+
 def _new_report(symbol: str, source: FundingSource) -> dict[str, Any]:
     return {"symbol": symbol, **source.as_dict(), "pages": 0, "received": 0, "inserted": 0, "updated": 0,
             "skipped": 0, "future": 0, "settlements": 0, "first": None, "last": None, "interval_hours": None,
@@ -186,7 +198,8 @@ def backfill_symbol(symbol: str, days: float | None = None, now: float | None = 
     """Fetch ``days`` of settlements (default ``backfill.default_days``) and report the stored range.
 
     ``coverage`` is the share of the requested range the stored settlements
-    span at their usual interval; a venue with less history notes where it starts.
+    span at their usual interval, None when that interval can't be inferred
+    (see :func:`_interval`); a venue with less history notes where it starts.
     """
     now = time.time() if now is None else now
     days = days or float(config().backfill["default_days"])
@@ -204,17 +217,17 @@ def backfill_symbol(symbol: str, days: float | None = None, now: float | None = 
     report["gaps"] = _gaps(stamps)
     if stamps.size:
         report["first"], report["last"] = _iso(stamps[0]), _iso(stamps[-1])
-    if stamps.size > 1:
-        interval = float(np.median(np.diff(stamps)))
+    interval = _interval(stamps)
+    if interval is not None:
         report["interval_hours"] = round(interval / 3600, 4)
         report["coverage"] = round(min(1.0, stamps.size * interval / (now - since)), 6)
-        if stamps[0] - since > interval:
-            report["notes"].append(
-                f"{source.exchange} funding history of {source.market} starts at {_iso(stamps[0])}, "
-                f"after the requested {_iso(since)}"
-            )
-    elif not report["errors"]:
+    elif not stamps.size and not report["errors"]:
         report["coverage"] = 0.0
+    if stamps.size and stamps[0] - since > (interval or max_age_seconds()):
+        report["notes"].append(
+            f"{source.exchange} funding history of {source.market} starts at {_iso(stamps[0])}, "
+            f"after the requested {_iso(since)}"
+        )
     return report
 
 

@@ -237,6 +237,26 @@ def test_backfill_reports_the_real_range_when_the_venue_returns_its_newest_page(
     assert report["pages"] == 2  # the second page made no progress
 
 
+@pytest.mark.parametrize("offsets", [(2, 6), (1.5, 4, 6.5), (2, 2 + 1 / 3)], ids=["two_far_apart", "spacing_too_long", "one_spacing"])
+def test_backfill_coverage_is_unknown_when_the_interval_cannot_be_inferred(monkeypatch, offsets):
+    now = T0 + 7 * 86400
+    since = now - 7 * 86400
+    _feed(monkeypatch, settlements=[(int(since + d * 86400) * 1000, 0.0001) for d in offsets])
+    report = funding.backfill_symbol("TKN", days=7, now=now)
+    assert report["errors"] == [] and report["settlements"] == len(offsets)
+    assert report["coverage"] is None and report["interval_hours"] is None
+    assert any("starts at" in note for note in report["notes"])
+
+
+def test_backfill_notes_a_late_start_with_a_single_settlement(monkeypatch):
+    now = T0 + 7 * 86400
+    _feed(monkeypatch, settlements=[((now - 2 * 86400) * 1000, 0.0001)])
+    report = funding.backfill_symbol("TKN", days=7, now=now)
+    assert report["errors"] == [] and report["settlements"] == 1
+    assert report["coverage"] is None and report["interval_hours"] is None
+    assert any("starts at" in note for note in report["notes"])
+
+
 def test_pager_stops_when_a_page_makes_no_progress(monkeypatch):
     now = T0 + 30 * 86400
     feed = _feed(monkeypatch, settlements=_grid(T0, T0 + 5 * 86400), newest_page=True)  # all older than asked
