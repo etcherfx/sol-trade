@@ -19,7 +19,7 @@ from typing import Any
 import numpy as np
 import pandas as pd
 
-from sol_trade import backtest, costs, history, ledger, rpc
+from sol_trade import backtest, costs, funding, history, ledger, rpc
 from sol_trade.config import config
 from sol_trade.costs import CostModel
 from sol_trade.engine import FORCED
@@ -242,6 +242,26 @@ def _reference_info(
     return info, reasons
 
 
+def _funding_info(strategy: Strategy, symbol: str, frame: pd.DataFrame, start: int, end: int) -> dict[str, Any]:
+    """The funding market a strategy reads, its stored settlements, and ``coverage``.
+
+    ``coverage`` is the share of bars ``[start, end)`` of ``frame`` on which
+    the strategy's longest funding mean has a value. Reported only: a bar
+    without one reads funding as missing, and the verdict doesn't change.
+    """
+    stored = funding.stats([symbol])[symbol]
+    closes = frame["ts"].to_numpy(dtype=float)[start:end] + strategy.period_seconds
+    known = ~np.isnan(funding.values(symbol, closes, strategy.funding_period)) if closes.size else np.zeros(0, bool)
+    return {
+        "source": {"exchange": stored["exchange"], "market": stored["market"]},
+        "period": strategy.funding_period,
+        "settlements": stored["settlements"],
+        "first": stored["first"],
+        "last": stored["last"],
+        "coverage": round(float(known.mean()), 6) if known.size else 0.0,
+    }
+
+
 def _cost_flags(model: CostModel, symbol: str) -> list[str]:
     if model.source == "default":
         return [COSTS_DEFAULT]
@@ -285,6 +305,8 @@ def evaluate(
         "costs": model.as_dict(),
         "flags": flags,
     }
+    if strategy.uses_funding:
+        data["funding"] = _funding_info(strategy, symbol, frame, cut.start, cut.holdout_start)
     if cut.selection_bars < max(gates["folds"], 2):
         result.update(
             verdict=INSUFFICIENT,
@@ -424,6 +446,8 @@ def holdout(
             result.update(verdict=INSUFFICIENT, passed=False, reasons=missing, start_ts=start_ts,
                           references=references, rpc=_rpc_delta(before))
             return result
+    if strategy.uses_funding:
+        result["funding"] = _funding_info(strategy, symbol, frame, cut.holdout_start, cut.end)
     signals = backtest.compute_signals(strategy, frame, symbol)
     capital, trade_size = backtest.sizing()
     selection = backtest.simulate(

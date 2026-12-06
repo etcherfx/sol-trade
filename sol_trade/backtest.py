@@ -35,18 +35,19 @@ def compute_signals(
     sentiment: Callable[..., Any] | None = None,
     fear_greed: Callable[..., Any] | None = None,
     references: Callable[..., Any] | None = None,
+    funding: Callable[..., Any] | None = None,
 ) -> tuple[np.ndarray, np.ndarray]:
     """Entry and exit flags per bar of ``frame``; bar ``i`` uses the window ending at ``i``.
 
     Bars without a full window of history get no signal. Strategies that
-    read sentiment, the Fear & Greed index or other symbols' candles get the
-    stored values unless ``sentiment``, ``fear_greed`` or ``references`` is
-    given; a referenced symbol with no stored candles raises
+    read sentiment, the Fear & Greed index, funding rates or other symbols'
+    candles get the stored values unless ``sentiment``, ``fear_greed``,
+    ``funding`` or ``references`` is given; a referenced symbol with no stored candles raises
     :class:`~sol_trade.history.MissingReference`.
     """
     entry = np.zeros(len(frame), dtype=bool)
     exit_ = np.zeros(len(frame), dtype=bool)
-    for bars, result in _evaluate_frame(strategy, frame, symbol, sentiment, fear_greed, references):
+    for bars, result in _evaluate_frame(strategy, frame, symbol, sentiment, fear_greed, references, funding):
         entry[bars] = result.entry
         exit_[bars] = result.exit
     return entry, exit_
@@ -112,6 +113,7 @@ def _evaluate_frame(
     sentiment: Callable[..., Any] | None,
     fear_greed: Callable[..., Any] | None,
     references: Callable[..., Any] | None,
+    funding: Callable[..., Any] | None = None,
 ) -> Iterator[tuple[slice, Any]]:
     """Evaluate every full window of ``frame`` in chunks; yields the bars each result covers."""
     if references is None and strategy.references:
@@ -120,6 +122,8 @@ def _evaluate_frame(
         from sol_trade.sentiment import features as sentiment
     if fear_greed is None and strategy.uses_fear_greed:
         from sol_trade.fear_greed import values as fear_greed
+    if funding is None and strategy.uses_funding:
+        from sol_trade.funding import values as funding
     n = len(frame)
     length = strategy.lookback
     if n < length:
@@ -130,7 +134,9 @@ def _evaluate_frame(
         stop = min(start + _CHUNK, n - length + 1)  # window starts in [start, stop)
         span = slice(start, stop + length - 1)
         bars = {c: windows(v[span], length) for c, v in series.items()}
-        result = strategy.evaluate(bars, windows(times[span], length), symbol, sentiment, fear_greed, references)
+        result = strategy.evaluate(
+            bars, windows(times[span], length), symbol, sentiment, fear_greed, references, funding
+        )
         yield slice(start + length - 1, stop + length - 1), result
 
 

@@ -13,6 +13,7 @@ kill switch, demotions, and paper candidates that qualify for live.
 """
 
 import asyncio
+import sqlite3
 import threading
 import time
 from datetime import UTC, datetime
@@ -24,6 +25,7 @@ from sol_trade import (
     backtest,
     costs,
     fear_greed,
+    funding,
     heartbeat,
     history,
     ledger,
@@ -365,6 +367,17 @@ def _report_absent_references(symbol: str, absent: list[str]) -> None:
         _reference_errors.pop(symbol, None)
 
 
+def _refresh_funding(symbol: str, strategy: Strategy, window_start: int, now: float) -> None:
+    """Fetch new funding settlements; a venue failure is logged and the bar is decided on stored rows."""
+    start = window_start - strategy.funding_period * funding.max_age_seconds()
+    try:
+        funding.refresh(symbol, start, now)
+    except sqlite3.Error:
+        raise
+    except Exception as e:  # noqa: BLE001 - the live loop never waits for an input
+        log_general.warning(f"{symbol}: funding refresh failed: {e}; deciding on the stored settlements")
+
+
 def run_symbol(
     book: Book, symbol: str, strategy: Strategy, now: float | None = None, allow_entry: bool = True
 ) -> dict[str, Any]:
@@ -411,6 +424,8 @@ def run_symbol(
         newest = len(ts) - 1
         _report_absent_references(symbol, references.absent(int(ts[lookback_start[newest]]), int(ts[newest])))
         ledger.record_blocked_entries(book.name, strategy.hash, symbol, blocked, now)
+    if strategy.uses_funding and len(new):
+        _refresh_funding(symbol, strategy, int(ts[0]), now)
     entry, exit_ = backtest.compute_signals(strategy, frame, symbol, references=references)
     is_live = book.name == ledger.LIVE
     for i in new:
@@ -435,6 +450,7 @@ def run_symbol(
         sentiment.features if strategy.uses_sentiment else None,
         fear_greed.values if strategy.uses_fear_greed else None,
         references,
+        funding.values if strategy.uses_funding else None,
     )
     return {
         "bars": len(new),

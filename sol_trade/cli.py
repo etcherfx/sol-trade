@@ -179,6 +179,8 @@ def cmd_backtest(args: argparse.Namespace) -> dict[str, Any]:
         warnings.append("live_sizing_differs_from_backtest")
     if strategy.uses_sentiment:
         warnings.append("sentiment_inputs_only_cover_the_recorded_period")
+    if strategy.uses_funding and (result.get("data", {}).get("funding") or {}).get("coverage", 0.0) < 1:
+        warnings.append("funding_inputs_only_cover_the_stored_period")
     return {**result, "warnings": warnings}
 
 

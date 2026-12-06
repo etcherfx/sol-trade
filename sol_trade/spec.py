@@ -146,6 +146,7 @@ _FUNCTIONS: dict[str, _Fn] = {
         takes_input=False,
     ),
     "fear_greed": _Fn({}, lambda p, n: {"": 1}, takes_input=False),
+    "funding": _Fn({"period": _period(1)}, lambda p, n: {"": 1}, takes_input=False),
 }
 
 
@@ -166,6 +167,8 @@ class EvalContext:
     fear_greed: Callable[[np.ndarray], np.ndarray] | None = None
     # (symbol, column, bar close times (L, N)) -> that symbol's column as of each close
     reference: Callable[[str, str, np.ndarray], np.ndarray] | None = None
+    # (symbol, bar close times (L, N), period) -> the mean of the last period funding settlements
+    funding: Callable[[str | None, np.ndarray, int], np.ndarray] | None = None
     values: dict[str, Any] = field(default_factory=dict)
     references: dict[tuple[str, str], np.ndarray] = field(default_factory=dict)
 
@@ -199,6 +202,11 @@ def _run_indicator(fn: str, params: dict[str, Any], source: Operand | None, ctx:
     if fn == "fear_greed":
         closes = ctx.times + ctx.period_seconds
         return np.full(closes.shape, np.nan) if ctx.fear_greed is None else ctx.fear_greed(closes)
+    if fn == "funding":
+        closes = ctx.times + ctx.period_seconds
+        if ctx.funding is None:
+            return np.full(closes.shape, np.nan)
+        return np.asarray(ctx.funding(ctx.symbol, closes, int(params["period"])), dtype=float).reshape(closes.shape)
     assert source is not None
     x = np.broadcast_to(np.asarray(source(ctx), dtype=float), ctx.columns["close"].shape).astype(float)
     if fn == "sma":
@@ -242,6 +250,7 @@ class _Compiler:
         self._failed: set[str] = set()
         self.uses_sentiment = False
         self.uses_fear_greed = False
+        self.funding_period = 0  # the largest period of a funding indicator; 0 when there is none
         self.reference_series: set[tuple[str, str]] = set()  # (symbol, column)
         self.indicator_refs: dict[str, frozenset[str]] = {}  # indicator -> reference symbols it reads
         # Rule operands that read a reference: (symbols, operand, bars of it a rule compares)
@@ -321,6 +330,8 @@ class _Compiler:
             hash=hashlib.sha256(canonical.encode()).hexdigest(),
             uses_sentiment=self.uses_sentiment,
             uses_fear_greed=self.uses_fear_greed,
+            uses_funding=self.funding_period > 0,
+            funding_period=self.funding_period,
             references=tuple(sorted({symbol for symbol, _ in self.reference_series})),
             reference_series=tuple(sorted(self.reference_series)),
             _reference_operands=list(self.reference_operands),
@@ -411,6 +422,8 @@ class _Compiler:
             self.uses_sentiment = True
         if fn_name == "fear_greed":
             self.uses_fear_greed = True
+        if fn_name == "funding":
+            self.funding_period = max(self.funding_period, int(params["period"]))
         needs = fn.need(params, input_need)
         self.needs[name] = needs
         self.indicator_refs[name] = input_refs
@@ -677,6 +690,8 @@ class Strategy:
     hash: str
     uses_sentiment: bool
     uses_fear_greed: bool
+    uses_funding: bool
+    funding_period: int  # the largest period a funding indicator reads; 0 without one
     references: tuple[str, ...]  # symbols whose candles the rules read, sorted
     reference_series: tuple[tuple[str, str], ...]  # (symbol, column) pairs the rules read, sorted
     _reference_operands: list[tuple[frozenset[str], Operand, int]]
@@ -692,6 +707,7 @@ class Strategy:
         sentiment: Callable[[str | None, np.ndarray, float], dict[str, np.ndarray]] | None = None,
         fear_greed: Callable[[np.ndarray], np.ndarray] | None = None,
         reference: Callable[[str, str, np.ndarray], np.ndarray] | None = None,
+        funding: Callable[[str | None, np.ndarray, int], np.ndarray] | None = None,
     ) -> Evaluation:
         """Signals for the last bar of each window; arrays are ``(L, N)``.
 
@@ -699,7 +715,7 @@ class Strategy:
         :class:`sol_trade.history.References`); without it evaluation raises.
         """
         columns = {c: np.asarray(bars[c], dtype=float) for c in COLUMNS}
-        ctx = EvalContext(columns, times, self.period_seconds, symbol, sentiment, fear_greed, reference)
+        ctx = EvalContext(columns, times, self.period_seconds, symbol, sentiment, fear_greed, reference, funding)
         for step in self._order:
             step(ctx)
         entry = np.asarray(self._entry(ctx))[-1].astype(bool)

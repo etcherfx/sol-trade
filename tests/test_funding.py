@@ -1,13 +1,18 @@
 """Perp funding rates: the store and backfill, no look-ahead, and the `funding` indicator everywhere."""
 
 import json
+import logging
+import sqlite3
 
 import numpy as np
 import pytest
 
-from sol_trade import cli, data_source, funding, history
+from sol_trade import backtest, cli, costs, data_source, evaluation, funding, history, rpc, spec, trading
 from sol_trade.config import config
-from tests.fakes import FakeFundingExchange
+from sol_trade.engine import Book, SimExecutor
+from tests.fakes import FakeExchange, FakeFundingExchange, bars_frame, make_ticks
+from tests.test_evaluation import _market
+from tests.test_parity import FIXTURE, MODEL, PERIOD, _fills, _trades
 
 HOUR = 3600
 EIGHT = 8 * HOUR
@@ -24,6 +29,14 @@ def _source(monkeypatch):
 
 def _put(*rows, source=None):
     funding.store(source or funding.source_for("TKN"), [(int(ts), float(rate)) for ts, rate in rows], now=0.0)
+
+
+def _filter_spec(period=1, threshold=0.0005, lookback=3):
+    return spec.compile_spec({
+        "schema": 1, "name": "fund", "timeframe": "1h", "lookback": lookback,
+        "indicators": {"f": {"fn": "funding", "period": period}},
+        "entry": {"not": ["f", ">", threshold]},
+    }, "fund")
 
 
 def _feed(monkeypatch, **kwargs):
@@ -52,6 +65,66 @@ def _run(*argv):
     return code, json.loads(lines[0])
 
 
+# ------------------------------------------------------------------ grammar
+
+
+def test_funding_compiles_with_a_default_period_and_rejects_bad_ones():
+    strategy = spec.compile_spec({
+        "schema": 1, "name": "x", "timeframe": "1h", "lookback": 2,
+        "indicators": {"f": {"fn": "funding"}}, "entry": ["f", ">", 0],
+    })
+    assert strategy.uses_funding and strategy.funding_period == 1
+    assert _filter_spec(period=6).funding_period == 6
+    plain = spec.compile_spec({**FIXTURE})
+    assert not plain.uses_funding and plain.funding_period == 0
+    for bad in (0, 1001, 1.5, "3"):
+        with pytest.raises(spec.SpecError, match=r"indicators\.f\.period"):
+            spec.compile_spec({
+                "schema": 1, "name": "x", "timeframe": "1h", "lookback": 2,
+                "indicators": {"f": {"fn": "funding", "period": bad}}, "entry": ["f", ">", 0],
+            })
+    with pytest.raises(spec.SpecError, match=r"indicators\.f\.input"):
+        spec.compile_spec({
+            "schema": 1, "name": "x", "timeframe": "1h", "lookback": 2,
+            "indicators": {"f": {"fn": "funding", "input": "close"}}, "entry": ["f", ">", 0],
+        })
+
+
+def test_funding_is_missing_when_not_supplied():
+    strategy = spec.compile_spec({
+        "schema": 1, "name": "x", "timeframe": "1h", "lookback": 2,
+        "indicators": {"f": {"fn": "funding"}}, "entry": ["f", ">", 0], "exit": {"not": ["f", ">", 0]},
+    })
+    frame = _market(4)
+    result = strategy.evaluate({c: frame[c].to_numpy()[-2:, None] for c in spec.COLUMNS},
+                               frame["ts"].to_numpy(dtype=float)[-2:, None], "TKN")
+    assert np.isnan(result.values["f"][0])
+    assert not result.entry[0] and result.exit[0]
+
+
+def test_funding_feeds_indicator_inputs_and_rules():
+    indicators = {"f": {"fn": "funding", "period": 4}, "z": {"fn": "zscore", "period": 3, "input": "f"}}
+    body = {"schema": 1, "name": "x", "timeframe": "1h", "indicators": indicators,
+            "entry": {"all": [["z", ">", 0], ["f", ">", 0.0002]]}}
+    with pytest.raises(spec.SpecError, match="warm-up of 3 bars"):
+        spec.compile_spec({**body, "lookback": 2})
+    strategy = spec.compile_spec({**body, "lookback": 3})
+    assert strategy.warmup == 3 and strategy.funding_period == 4
+    seen = []
+
+    def feed(symbol, closes, period):
+        seen.append((symbol, period, closes.shape))
+        return (closes - closes.min()) / 3600 * 0.0001
+
+    frame = _market(5)
+    times = spec.windows(frame["ts"].to_numpy(dtype=float), 3)
+    bars = {c: spec.windows(frame[c].to_numpy(dtype=float), 3) for c in spec.COLUMNS}
+    result = strategy.evaluate(bars, times, "TKN", funding=feed)
+    assert seen == [("TKN", 4, (3, 3))]
+    assert np.isfinite(result.values["z"]).all()
+    np.testing.assert_array_equal(result.entry, [False, True, True])  # rising funding: z > 0; only later bars clear 0.0002
+
+
 # ---------------------------------------------------------------- alignment
 
 
@@ -60,6 +133,21 @@ def test_a_settlement_is_read_only_by_bars_that_close_after_it():
     closes = np.array([T0 - 1, T0, T0 + 1, T0 + HOUR, np.nan])
     np.testing.assert_array_equal(funding.values("TKN", closes), [np.nan, np.nan, 0.001, 0.001, np.nan])
     assert funding.values("TKN", closes.reshape(1, 5)).shape == (1, 5)
+
+
+def test_a_later_settlement_does_not_change_earlier_signals():
+    frame = _market(48, t0=T0)
+    strategy = _filter_spec()
+    _put(*[(T0 + k * EIGHT, 0.0) for k in range(2)])  # settlements before the late one read 0
+    before, _ = backtest.compute_signals(strategy, frame, "TKN")
+    late = T0 + 2 * EIGHT  # exactly the close of bar 15
+    _put((late, 0.001))
+    after, _ = backtest.compute_signals(strategy, frame, "TKN")
+    closes = frame["ts"].to_numpy() + HOUR
+    unchanged = closes <= late
+    np.testing.assert_array_equal(after[unchanged], before[unchanged])
+    assert before[unchanged][strategy.lookback - 1 :].all()
+    assert not after[~unchanged][:8].any()  # read from the next bar on
 
 
 def test_subsecond_stamps_never_round_into_an_earlier_bar():
@@ -88,6 +176,23 @@ def test_a_hole_in_the_stored_settlements_reads_as_missing(monkeypatch):
     assert funding.stats(["TKN"])["TKN"]["gaps"] == 1
     monkeypatch.setitem(config().funding, "max_age_hours", 72)  # hot-reloadable
     assert funding.values("TKN", closes[2:3])[0] == pytest.approx(4e-4)
+
+
+def test_funding_without_a_symbol_is_missing(monkeypatch):
+    def no_exchange(*_a, **_k):
+        raise AssertionError("fetched funding")
+
+    monkeypatch.setattr(data_source, "get_exchange", no_exchange)
+    _put((T0, 0.001))
+    assert np.isnan(funding.values(None, np.array([T0 + HOUR]))).all()
+    frame = _market(24, t0=T0)
+    strategy = spec.compile_spec({
+        "schema": 1, "name": "x", "timeframe": "1h", "lookback": 2,
+        "indicators": {"f": {"fn": "funding"}}, "entry": ["f", ">", 0],
+    })
+    entry, _ = backtest.compute_signals(strategy, frame)
+    assert not entry.any()
+    assert np.isnan(funding.values("NOPE", np.array([T0 + HOUR]))).all()
 
 
 # --------------------------------------------------------- store and backfill
@@ -198,3 +303,189 @@ def test_backfill_input_flags_are_exclusive():
     assert code == 2 and payload["error"] == "usage"
     code, payload = _run("backfill", "--funding", "--timeframes", "1h")
     assert code == 2 and payload["error"] == "usage"
+
+
+# ------------------------------------------------- research and the live loop
+
+
+def _funded_store(fraction=1.0, n=1500):
+    """Hourly TKN candles and 8-hourly funding over the newest ``fraction`` of them, some of it extreme."""
+    frame = _market(n, t0=T0)
+    history._store(history.source_for("TKN"), "1h", [history.Bar(*row) for row in frame.itertuples(index=False)])
+    end = T0 + n * HOUR
+    start = int(end - fraction * n * HOUR) // EIGHT * EIGHT
+    _put(*[(ts, 0.001 if (ts // EIGHT) % 3 == 0 else 0.0) for ts in range(start, end, EIGHT)])
+    return frame
+
+
+SWING_FUNDED = {
+    "schema": 1, "name": "swing_funded", "timeframe": "1h", "lookback": 40,
+    "risk": {"stoploss": 8},
+    "indicators": {"mean": {"fn": "sma", "period": 30}, "fund": {"fn": "funding"}},
+    "entry": {"all": [["close", "<", {"mul": [0.975, "mean"]}], {"not": ["fund", ">", 0.0005]}]},
+    "exit": ["close", ">", {"mul": [1.02, "mean"]}],
+}
+
+
+def test_book_signals_and_holdout_read_the_stored_funding(monkeypatch):
+    monkeypatch.setitem(config().gates, "holdout_days", 20)
+    frame = _funded_store()
+    strategy = spec.compile_spec(SWING_FUNDED)
+    stored, _ = backtest.compute_signals(strategy, frame, "TKN", funding=funding.values)
+    blind, _ = backtest.compute_signals(strategy, frame, "TKN", funding=lambda _s, c, _p: np.full(c.shape, np.nan))
+    assert (blind & ~stored).any(), "funding should block some entries"
+    np.testing.assert_array_equal(backtest.compute_signals(strategy, frame, "TKN")[0], stored)
+    np.testing.assert_array_equal(backtest.book_signals(strategy, frame, "TKN", "paper:x")[0], stored)
+    result = evaluation.holdout(strategy, "TKN", frame, MODEL)
+    assert result["funding"]["coverage"] == 1.0 and result["funding"]["source"]["market"] == MARKET
+
+
+def test_backtest_reports_funding_coverage(tmp_path, monkeypatch):
+    monkeypatch.setattr(config(), "confluence_enabled", False)
+    monkeypatch.setitem(config().gates, "holdout_days", 20)
+    _funded_store(fraction=0.5, n=2000)
+    folder = tmp_path / "strategies"
+    folder.mkdir()
+    (folder / "swing_funded.json").write_text(json.dumps(SWING_FUNDED))
+    code, payload = _run("backtest", "swing_funded", "TKN")
+    assert code == 0, payload
+    info = payload["data"]["funding"]
+    assert info["source"] == {"exchange": "okx", "market": MARKET} and info["period"] == 1
+    assert 0.0 < info["coverage"] < 1.0 and info["settlements"] > 0
+    assert "funding_inputs_only_cover_the_stored_period" in payload["warnings"]
+    assert payload["rpc"] == {"calls": 0, "cu": 0}
+
+
+def test_funding_research_makes_no_rpc_calls(monkeypatch):
+    class _NoRpc:
+        def __getattr__(self, name):
+            raise AssertionError(f"research called the RPC: {name}")
+
+    monkeypatch.setattr(config(), "_client", _NoRpc())
+    before = rpc.usage.snapshot()
+    now = T0 + 100 * HOUR
+    _feed(monkeypatch, settlements=_grid(T0, now))
+    assert funding.backfill_symbol("TKN", days=4, now=now)["errors"] == []
+    frame = _funded_store(n=600)
+    result = evaluation.evaluate(spec.compile_spec(SWING_FUNDED), "TKN", frame, MODEL, record=False)
+    assert result["rpc"] == {"calls": 0, "cu": 0}
+    assert rpc.usage.snapshot() == before
+
+
+class _LiveExchange(FakeExchange):
+    """Candles and funding from one fake venue, as one ccxt client serves both."""
+
+    def __init__(self, ticks, clock, t0, feed: FakeFundingExchange) -> None:
+        super().__init__(ticks, PERIOD, clock, t0)
+        self.feed = feed
+        self.has = feed.has
+
+    def load_markets(self):
+        return self.feed.load_markets()
+
+    def fetch_funding_rate_history(self, *args, **kwargs):
+        return self.feed.fetch_funding_rate_history(*args, **kwargs)
+
+
+def _live_exchange(monkeypatch, ticks, clock, t0, settlements, delay=30):
+    feed = FakeFundingExchange(settlements, clock=lambda: clock["now"] - delay, market=MARKET)
+    exchange = _LiveExchange(ticks, lambda: clock["now"], t0, feed)
+    monkeypatch.setattr(data_source, "get_exchange", lambda *_a, **_k: exchange)
+    return exchange, feed
+
+
+FUNDED_PARITY = {
+    **FIXTURE,
+    "name": "parity_funding",
+    "indicators": {**FIXTURE["indicators"], "fund": {"fn": "funding", "period": 2}},
+    "entry": {"all": [FIXTURE["entry"], {"not": ["fund", ">", 0.0005]}]},
+}
+
+
+@pytest.mark.parametrize("seed", [11, 23])
+def test_backtest_and_live_loop_trade_identically_with_funding(monkeypatch, seed):
+    n_bars = 200
+    ticks = make_ticks(n_bars, ticks_per_bar=6, seed=seed)
+    frame = bars_frame(ticks, PERIOD)
+    t0 = int(frame["ts"].iat[0])
+    rng = np.random.default_rng(seed)
+    # A settlement every 5 bars, stamped on a bar close and published 30 s later.
+    stamps = range(t0 - 3600, t0 + n_bars * PERIOD, 5 * PERIOD)
+    settlements = [(ts * 1000, 0.001 if rng.random() < 0.6 else 0.0) for ts in stamps]
+    clock = {"now": 0.0}
+    _, feed = _live_exchange(monkeypatch, ticks, clock, t0, settlements)
+    monkeypatch.setattr(costs, "model_for", lambda _symbol: MODEL)
+    strategy = spec.compile_spec(FUNDED_PARITY)
+
+    live = Book("dry_run", 100.0, SimExecutor(costs.model_for), 100.0, 100.0)
+    start_bar = 40
+    now = t0 + start_bar * PERIOD + 1
+    end = t0 + (n_bars - 1) * PERIOD
+    while now < end:
+        clock["now"] = now
+        trading.run_symbol(live, "TKN", strategy, now=now)
+        now += 20
+    last_closed = int(clock["now"] // PERIOD) * PERIOD - PERIOD
+    assert feed.calls, "the live loop fetched funding"
+
+    entry, exit_ = backtest.compute_signals(strategy, frame, "TKN")
+    blind, _ = backtest.compute_signals(strategy, frame, "TKN", funding=lambda _s, c, _p: np.full(c.shape, np.nan))
+    first = start_bar - 1
+    stop = int((last_closed - t0) // PERIOD) + 1
+    assert (blind[first:stop] & ~entry[first:stop]).any(), "funding should block an entry"
+    sim = Book("backtest", 100.0, SimExecutor(costs.model_for), 100.0, 100.0)
+    risk = strategy.risk
+    for i in range(first, stop):
+        row = frame.iloc[i]
+        ts = int(row.ts)
+        sim.on_open("TKN", ts, row.open, risk)
+        sim.on_low("TKN", ts, row.open, row.low, risk)
+        sim.on_close("TKN", ts, row.high, row.close, bool(entry[i]), bool(exit_[i]), risk, strategy.name, strategy.hash)
+
+    assert len(sim.trades) >= 2, "fixture should trade"
+    assert _trades(live, last_closed) == _trades(sim, last_closed)
+    assert _fills(live, last_closed) == _fills(sim, last_closed)
+
+
+def test_a_failed_funding_refresh_keeps_the_bar_and_logs(monkeypatch, caplog):
+    ticks = make_ticks(80, seed=5)
+    frame = bars_frame(ticks, PERIOD)
+    t0 = int(frame["ts"].iat[0])
+    clock = {"now": t0 + 60 * PERIOD + 1}
+    exchange, feed = _live_exchange(monkeypatch, ticks, clock, t0, [])
+    feed.fail = ConnectionError("venue down")
+    strategy = spec.compile_spec({**FUNDED_PARITY, "risk": {"stoploss": 0.01}})
+    book = Book("dry_run", 100.0, SimExecutor(lambda _s: MODEL), 100.0, 100.0)
+    with caplog.at_level(logging.WARNING, logger="general_logger"):
+        view = trading.run_symbol(book, "TKN", strategy, now=clock["now"])
+    assert view["bars"] == 1 and book.state("TKN").last_bar_ts == t0 + 59 * PERIOD
+    assert any("funding refresh failed" in r.message and "venue down" in r.message for r in caplog.records)
+    assert np.isnan(view["values"]["fund"])
+
+    def broken(*_a, **_k):
+        raise sqlite3.OperationalError("disk I/O error")
+
+    monkeypatch.setattr(funding, "refresh", broken)
+    clock["now"] += PERIOD
+    with pytest.raises(sqlite3.OperationalError):
+        trading.run_symbol(book, "TKN", strategy, now=clock["now"])
+
+
+def test_strategies_without_funding_never_fetch_it(monkeypatch):
+    ticks = make_ticks(80, seed=5)
+    frame = bars_frame(ticks, PERIOD)
+    t0 = int(frame["ts"].iat[0])
+    clock = {"now": t0 + 60 * PERIOD + 1}
+    _, feed = _live_exchange(monkeypatch, ticks, clock, t0, [(t0 * 1000, 0.001)])
+
+    def no_values(*_a, **_k):
+        raise AssertionError("read funding")
+
+    monkeypatch.setattr(funding, "values", no_values)
+    strategy = spec.compile_spec(FIXTURE)
+    book = Book("dry_run", 100.0, SimExecutor(lambda _s: MODEL), 100.0, 100.0)
+    for _ in range(5):
+        clock["now"] += PERIOD
+        trading.run_symbol(book, "TKN", strategy, now=clock["now"])
+    backtest.compute_signals(strategy, frame, "TKN")
+    assert feed.calls == []

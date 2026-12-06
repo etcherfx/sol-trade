@@ -31,6 +31,7 @@
 | Kill switch | Flattens everything and pauses at a 15% drawdown |
 | Sentiment recorder | Records Reddit posts and comments as strategy inputs, and imports archived ones for backtests |
 | Fear & Greed index | The daily Crypto Fear & Greed index as a strategy input |
+| Funding rate | Perpetual futures funding settlements of a token's candle exchange as a strategy input |
 | Whale tracking | Watches configured wallets for accumulation or dumping *(opt-in)* |
 | Confluence filter | Sizes trades from whale activity, market regime, and sentiment *(opt-in)* |
 | Market regime | Scales positions down in bearish markets *(opt-in)* |
@@ -182,7 +183,7 @@ Each section is an object in `config.json`; keys you leave out keep their defaul
 | | `max_sample_age_days` | Older quotes are stale | `14` |
 | | `request_interval_seconds` | Gap between Jupiter requests while measuring; keyless access allows 0.5 a second, a free API key 1 | `2.1` |
 | | `rate_limit_retries` / `rate_limit_backoff_seconds` | HTTP 429 retries, waiting the `Retry-After` header or doubling from the backoff | `4` / `5` |
-| `funding` | `max_age_hours` | How long a stored funding settlement counts before the next one; longer holes are `gaps` in `backfill --funding` and `status` | `24` |
+| `funding` | `max_age_hours` | How long a [funding settlement](#funding-rate) is read before it counts as missing | `24` |
 | `backfill` | `default_timeframes` / `default_days` | What `backfill` downloads without arguments | `["1h"]` / `730` |
 | | `page_limit` | Bars per exchange request | `100` |
 | `gates` | see [Research pipeline](#research-pipeline) | | |
@@ -354,6 +355,14 @@ Sentiment is known only where it was covered. Each import covers its subreddits 
 
 The `fear_greed` indicator reads the daily [Crypto Fear & Greed index](https://alternative.me/crypto/fear-and-greed-index/) (0 to 100) from `sentiment.fear_greed_url`. `backfill --fear-greed` stores its whole history in `data/sentiment.db` (safe to repeat), and the running bot refreshes it every `sentiment.fear_greed_refresh_hours`. A day's value describes the whole day, so a bar sees it only once the day is over: a bar closing at or after 00:00 UTC on the next day reads it. Before the first value, and on days the index has no value, the indicator is missing; it never falls back to an older day. Backtests, paper books and the live loop read it the same way. `status` shows the stored range.
 
+### Funding rate
+
+The `funding` indicator reads the funding rate of the token's perpetual swap as a decimal per settlement (`0.0001` is 0.01%). It comes from the token's candle source: the perpetual `BASE/QUOTE:QUOTE` on the same exchange and quote (`token_exchanges[symbol]`, else `data_exchange` and the primary token), for example `SOL/USDT:USDT` on OKX for `"token_exchanges": {"SOL": {"exchange": "okx", "quote": "USDT"}}`. Exchanges without funding history in ccxt (such as Coinbase and Kraken), or without that perpetual, can't serve it: `backfill --funding` fails naming the exchange and market. Venues keep different depths of funding history (OKX about three months); `backfill --funding` reports where the stored history starts and its `coverage` of the requested days.
+
+`backfill --funding [--symbols A,B] [--days N]` stores the settlements in the candle store (`candles_path`), keyed by exchange and market so two venues never mix (safe to repeat; revised rates are updated). While the bot trades a strategy that reads funding, it fetches new settlements when a bar closes; if the exchange fails, it logs a warning and decides the bar on the stored settlements, and stops and exits run as usual. Strategies without a `funding` indicator never fetch it.
+
+A bar reads only settlements stamped strictly before its close: a settlement at 08:00 UTC is first read by the bar that closes after 08:00, because the bot decides a bar as soon as it closes, before the exchange may publish the settlement stamped then. Stamps are rounded up to the whole second. With `period` N, the value is the mean of the last N settlements. It is missing before N settlements exist, once the newest is older than `funding.max_age_hours`, and when two of the N are further apart than that, so a hole in the stored history (the bot was off, or the venue's history starts later) is missing, never an older rate carried forward. Backtests, held-out periods, paper books and the live loop read it the same way. `backtest` reports the market, the stored range and the `coverage` of the selection bars in `data.funding` and warns `funding_inputs_only_cover_the_stored_period` below full coverage; the verdict doesn't change, and on bars without funding a comparison with it is false. `status` shows each traded token's stored range and gaps.
+
 </details>
 
 ## Custom strategies
@@ -403,6 +412,7 @@ A strategy is a JSON file, `strategies/{name}.json`, where `name` is lowercase w
 | `stoch` | `k` (14), `d` (3), `smooth` (3) | `k`, `d` |
 | `sentiment` | `window_hours` (24) | `score`, `mentions` (see [Sentiment recorder](#sentiment-recorder)) |
 | `fear_greed` | none | one value, 0 (extreme fear) to 100 (extreme greed), from the previous UTC day (see [Fear & Greed index](#fear--greed-index)) |
+| `funding` | `period` (1) | one value: the mean of the last `period` perp funding settlements before the bar's close, as a decimal (see [Funding rate](#funding-rate)) |
 
 - **Series** are `open`, `high`, `low`, `close`, `volume`, an indicator name, or `name.output` for indicators with several outputs (`bb.lower`). Numbers work anywhere a series does.
 - **Arithmetic:** `{"add": [a, b]}`, `sub`, `mul`, `div`, and `{"shift": [series, bars]}` for an earlier bar's value.
@@ -451,9 +461,9 @@ Every strategy variant counts: the deflated Sharpe ratio corrects for the number
 | --- | --- |
 | `backfill [--symbols A,B] [--timeframes 1h,15m] [--days N]` | Per series: source, bars added, range, gaps, duplicates, bad bars, coverage of the requested days and notes such as where the venue's history starts |
 | `backfill --fear-greed` | The [Fear & Greed index](#fear--greed-index) history instead of candles: days received, inserted, updated, the stored range and missing days |
-| `backfill --funding [--symbols A,B] [--days N]` | The perp funding rate history of each symbol's candle exchange and quote (`BASE/QUOTE:QUOTE`) instead of candles, per symbol: exchange and market, settlements received, inserted, updated, skipped (malformed) and `future` (not settled yet), the stored range, `interval_hours`, `gaps` longer than `funding.max_age_hours`, `coverage` of the requested days and notes such as where the venue's history starts; `funding_incomplete` when a symbol failed. Can't be combined with `--fear-greed` or `--timeframes` |
+| `backfill --funding [--symbols A,B] [--days N]` | The [funding rate](#funding-rate) history instead of candles, per symbol: exchange and market, settlements received, inserted, updated, skipped (malformed) and `future` (not settled yet), the stored range, `interval_hours`, `gaps` longer than `funding.max_age_hours`, `coverage` of the requested days and notes such as where the venue's history starts; `funding_incomplete` when a symbol failed. Can't be combined with `--fear-greed` or `--timeframes` |
 | `import-sentiment <file> [<file> ...] [--subreddits a,b] [--after YYYY-MM-DD] [--before YYYY-MM-DD]` | Per file: lines read, kept, inserted, duplicates, skipped (other subreddits, outside the days), bad lines, and the coverage it recorded per subreddit |
-| `backtest <strategy> <symbol>` | `verdict`, `reasons`, metrics, folds, benchmarks, gates, deflated Sharpe, trial number and count, flags, `rpc`; for a strategy that reads other symbols, `data.references` gives each one's source, stored range, the `series` read, `coverage` (share of selection bars with a value of each) and `usable_bars` (selection bars where every rule operand reading it has a value; below `gates.min_reference_coverage` of the selection bars the verdict is `INSUFFICIENT_EVIDENCE`) |
+| `backtest <strategy> <symbol>` | `verdict`, `reasons`, metrics, folds, benchmarks, gates, deflated Sharpe, trial number and count, flags, `rpc`; for a strategy that reads other symbols, `data.references` gives each one's source, stored range, the `series` read, `coverage` (share of selection bars with a value of each) and `usable_bars` (selection bars where every rule operand reading it has a value; below `gates.min_reference_coverage` of the selection bars the verdict is `INSUFFICIENT_EVIDENCE`); for a strategy that reads `funding`, `data.funding` gives the market, the longest `period`, the stored settlements and range, and `coverage` (share of selection bars with a value) |
 | `candidates [--symbol S]` | The pipeline, trials, and whether trading is paused |
 | `promote <strategy> <symbol>` | The transition, or a refusal code (`not_passed`, `costs_unmeasured`, `paper_full`, `source_conflict`, `not_ready`, `holdout_insufficient`, `holdout_failed`, ...) |
 | `demote <strategy> <symbol> [--reason R]` | The transition; `demote_pending` while the bot still has to sell |
