@@ -97,6 +97,16 @@ def test_backtest_names_spec_errors(tmp_path):
     assert payload["details"][0].startswith("lookback:")
 
 
+def test_backtest_names_an_integer_over_the_json_digit_limit(tmp_path):
+    folder = tmp_path / "strategies"
+    folder.mkdir()
+    (folder / "huge.json").write_text('{"schema": ' + "1" * 5000 + "}")
+    code, payload = _run("backtest", "huge", "TKN")
+    assert code == 1
+    assert payload["error"] == "invalid_strategy"
+    assert payload["details"][0].startswith("$: invalid JSON:")
+
+
 def test_promote_refusal_has_a_code(stored_strategy):
     code, payload = _run("promote", stored_strategy, "TKN")
     assert code == 1

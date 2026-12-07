@@ -50,6 +50,25 @@ def test_non_finite_risk_number_is_a_spec_error(stoploss):
     assert any(e.startswith("risk.stoploss:") for e in raised.value.errors)
 
 
+_TOO_MANY_DIGITS = '{"schema": ' + "1" * 5000 + "}"
+
+
+def test_integer_over_the_json_digit_limit_is_a_spec_error():
+    with pytest.raises(spec.SpecError) as raised:
+        spec.parse_spec(_TOO_MANY_DIGITS, "fixture")
+    assert len(raised.value.errors) == 1
+    assert raised.value.errors[0].startswith("$: invalid JSON:")
+
+
+def test_load_strategy_reports_an_integer_over_the_json_digit_limit(tmp_path):
+    folder = tmp_path / "strategies"
+    folder.mkdir()
+    (folder / "fixture.json").write_text(_TOO_MANY_DIGITS)
+    with pytest.raises(spec.SpecError) as raised:
+        spec.load_strategy("fixture")
+    assert raised.value.errors[0].startswith("$: invalid JSON:")
+
+
 def test_unknown_function_is_named_with_its_path():
     errors = _errors(_spec(indicators={"fast": {"fn": "emaa", "period": 9}, "slow": {"fn": "ema", "period": 21}}))
     assert len(errors) == 1

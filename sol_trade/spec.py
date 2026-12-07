@@ -759,6 +759,8 @@ def parse_spec(text: str, expected_name: str | None = None) -> Strategy:
         spec = json.loads(text)
     except json.JSONDecodeError as e:
         raise SpecError([f"$: invalid JSON at line {e.lineno} column {e.colno}: {e.msg}"]) from e
+    except ValueError as e:  # an integer over Python's int-to-string digit limit
+        raise SpecError([f"$: invalid JSON: {e}"]) from e
     return compile_spec(spec, expected_name)
 
 
