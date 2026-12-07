@@ -286,7 +286,7 @@ def test_backfill_notes_a_late_start_with_a_single_settlement(monkeypatch):
 
 def test_pager_stops_when_a_page_makes_no_progress(monkeypatch):
     now = T0 + 30 * 86400
-    feed = _feed(monkeypatch, settlements=_grid(T0, T0 + 5 * 86400), newest_page=True)  # all older than asked
+    feed = _feed(monkeypatch, settlements=_grid(T0, T0 + 5 * 86400), newest_page=True, max_calls=1)  # all older than asked
     report = funding.backfill_symbol("TKN", days=1, now=now)
     assert report["pages"] == 1 and report["settlements"] == 0
     assert report["coverage"] == 0.0 and report["interval_hours"] is None
