@@ -230,7 +230,7 @@ def test_backfill_refuses_a_venue_without_funding_history(monkeypatch):
 def test_backfill_reports_the_real_range_when_the_venue_returns_its_newest_page(monkeypatch):
     now = T0 + 365 * 86400
     settlements = _grid(T0, now)
-    _feed(monkeypatch, settlements=settlements, newest_page=True)
+    _feed(monkeypatch, settlements=settlements, newest_page=True, max_calls=2)
     report = funding.backfill_symbol("TKN", days=200, now=now)
     assert report["errors"] == [] and report["settlements"] == 100
     assert report["first"] == history._iso(settlements[-100][0] // 1000)
@@ -305,7 +305,7 @@ def test_backfill_reaches_a_market_listed_after_the_first_window(monkeypatch):
 
 def test_pager_stops_against_a_venue_that_never_returns_anything(monkeypatch):
     now = T0 + 30 * 86400
-    feed = _feed(monkeypatch, interval_ms=HOUR * 1000)
+    feed = _feed(monkeypatch, interval_ms=HOUR * 1000, max_calls=9)
     report = funding.backfill_symbol("TKN", days=30, now=now)
     assert report["errors"] == [] and report["settlements"] == 0
     assert report["coverage"] == 0.0 and report["interval_hours"] is None
