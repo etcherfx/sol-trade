@@ -97,7 +97,7 @@ def test_backtest_names_spec_errors(tmp_path):
     assert payload["details"][0].startswith("lookback:")
 
 
-def test_backtest_names_an_integer_over_the_json_digit_limit(tmp_path):
+def test_backtest_names_an_integer_over_the_json_digit_limit(tmp_path, int_digit_limit):
     folder = tmp_path / "strategies"
     folder.mkdir()
     (folder / "huge.json").write_text('{"schema": ' + "1" * 5000 + "}")

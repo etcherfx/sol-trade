@@ -8,6 +8,7 @@ imports sol_trade, so the config singleton below is the only one.
 import json
 import os
 import shutil
+import sys
 import tempfile
 
 import pytest
@@ -62,3 +63,12 @@ def pytest_sessionfinish(session, exitstatus):
 def _isolated_cwd(tmp_path, monkeypatch):
     """Each test runs in its own folder, so relative data/ and strategies/ paths never leak."""
     monkeypatch.chdir(tmp_path)
+
+
+@pytest.fixture
+def int_digit_limit():
+    """Pin Python's integer-text digit limit (the machine's setting varies), then restore it."""
+    previous = sys.get_int_max_str_digits()
+    sys.set_int_max_str_digits(4300)
+    yield 4300
+    sys.set_int_max_str_digits(previous)

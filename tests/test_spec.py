@@ -53,14 +53,14 @@ def test_non_finite_risk_number_is_a_spec_error(stoploss):
 _TOO_MANY_DIGITS = '{"schema": ' + "1" * 5000 + "}"
 
 
-def test_integer_over_the_json_digit_limit_is_a_spec_error():
+def test_integer_over_the_json_digit_limit_is_a_spec_error(int_digit_limit):
     with pytest.raises(spec.SpecError) as raised:
         spec.parse_spec(_TOO_MANY_DIGITS, "fixture")
     assert len(raised.value.errors) == 1
     assert raised.value.errors[0].startswith("$: invalid JSON:")
 
 
-def test_load_strategy_reports_an_integer_over_the_json_digit_limit(tmp_path):
+def test_load_strategy_reports_an_integer_over_the_json_digit_limit(tmp_path, int_digit_limit):
     folder = tmp_path / "strategies"
     folder.mkdir()
     (folder / "fixture.json").write_text(_TOO_MANY_DIGITS)
