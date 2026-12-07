@@ -41,6 +41,15 @@ def test_valid_spec_compiles():
     assert strategy.risk.trailing_stoploss == 0.0
 
 
+@pytest.mark.parametrize("stoploss", [10**400, float("inf"), float("nan")], ids=["huge-int", "inf", "nan"])
+def test_non_finite_risk_number_is_a_spec_error(stoploss):
+    data = json.loads(spec._BUILTIN_DIR.joinpath("default.json").read_text())
+    data["risk"]["stoploss"] = stoploss
+    with pytest.raises(spec.SpecError) as raised:
+        spec.parse_spec(json.dumps(data), "default")
+    assert any(e.startswith("risk.stoploss:") for e in raised.value.errors)
+
+
 def test_unknown_function_is_named_with_its_path():
     errors = _errors(_spec(indicators={"fast": {"fn": "emaa", "period": 9}, "slow": {"fn": "ema", "period": 21}}))
     assert len(errors) == 1
