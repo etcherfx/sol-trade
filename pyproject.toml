@@ -5,10 +5,10 @@ description = "A Solana trading bot that runs your strategies and swaps through 
 readme = "README.md"
 requires-python = ">=3.11"
 dependencies = [
-    "ccxt==4.5.94",
+    "ccxt==4.5.95",
     "defusedxml>=0.7.1",
-    "httpx==0.28.1",
-    "pandas==3.1.1",
+    "httpx==0.29.0",
+    "pandas==3.1.2",
     "prompt-toolkit==3.0.53",
     "python-dotenv==1.2.4",
     "solana==0.42.0",
